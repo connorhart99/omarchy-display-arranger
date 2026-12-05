@@ -151,11 +151,20 @@ function formatModeValue(width, height, refresh) {
   return w + "x" + h + "@" + r.toFixed(2)
 }
 
-function formatModeLabel(width, height, refresh) {
-  var w = Math.round(Number(width) || 1920)
-  var h = Math.round(Number(height) || 1080)
-  var r = Math.round(Number(refresh) || 60)
-  return w + "×" + h + " @ " + r + " Hz"
+function formatResolutionValue(width, height) {
+  return Math.round(Number(width) || 1920) + "x" + Math.round(Number(height) || 1080)
+}
+
+function formatResolutionLabel(width, height) {
+  return Math.round(Number(width) || 1920) + "×" + Math.round(Number(height) || 1080)
+}
+
+function formatRefreshValue(refresh) {
+  return (Number(refresh) || 60).toFixed(2)
+}
+
+function formatRefreshLabel(refresh) {
+  return Math.round(Number(refresh) || 60) + " Hz"
 }
 
 function parseModeString(str) {
@@ -170,8 +179,18 @@ function parseModeString(str) {
     height: height,
     refresh: refresh,
     value: formatModeValue(width, height, refresh),
-    label: formatModeLabel(width, height, refresh)
+    resolution: formatResolutionValue(width, height),
+    refreshValue: formatRefreshValue(refresh)
   }
+}
+
+function parseResolutionString(str) {
+  var m = String(str || "").match(/^(\d+)x(\d+)$/i)
+  if (!m) return null
+  var width = parseInt(m[1], 10)
+  var height = parseInt(m[2], 10)
+  if (!isFinite(width) || !isFinite(height) || width <= 0 || height <= 0) return null
+  return { width: width, height: height }
 }
 
 function parseModeOptions(availableModes, currentWidth, currentHeight, currentRefresh) {
@@ -182,7 +201,6 @@ function parseModeOptions(availableModes, currentWidth, currentHeight, currentRe
     for (var i = 0; i < availableModes.length; i++) {
       var parsed = parseModeString(availableModes[i])
       if (!parsed) continue
-      // Deduplicate by resolution + rounded Hz, keeping the first (usually exact) rate
       var dedupeKey = parsed.width + "x" + parsed.height + "@" + Math.round(parsed.refresh)
       if (seen[dedupeKey]) continue
       seen[dedupeKey] = true
@@ -193,7 +211,9 @@ function parseModeOptions(availableModes, currentWidth, currentHeight, currentRe
   var curVal = formatModeValue(currentWidth, currentHeight, currentRefresh)
   var hasCurrent = false
   for (var j = 0; j < list.length; j++) {
-    if (list[j].value === curVal) {
+    if (list[j].width === Math.round(Number(currentWidth))
+        && list[j].height === Math.round(Number(currentHeight))
+        && Math.abs(list[j].refresh - Number(currentRefresh)) < 0.5) {
       hasCurrent = true
       break
     }
@@ -204,7 +224,8 @@ function parseModeOptions(availableModes, currentWidth, currentHeight, currentRe
       height: Math.round(Number(currentHeight)),
       refresh: Number(currentRefresh) || 60,
       value: curVal,
-      label: formatModeLabel(currentWidth, currentHeight, currentRefresh)
+      resolution: formatResolutionValue(currentWidth, currentHeight),
+      refreshValue: formatRefreshValue(currentRefresh)
     })
   }
 
@@ -216,6 +237,88 @@ function parseModeOptions(availableModes, currentWidth, currentHeight, currentRe
   })
 
   return list
+}
+
+function resolutionOptionsFor(modeOptions, currentWidth, currentHeight) {
+  var seen = {}
+  var list = []
+
+  if (Array.isArray(modeOptions)) {
+    for (var i = 0; i < modeOptions.length; i++) {
+      var m = modeOptions[i]
+      if (!m) continue
+      var key = formatResolutionValue(m.width, m.height)
+      if (seen[key]) continue
+      seen[key] = true
+      list.push({
+        value: key,
+        label: formatResolutionLabel(m.width, m.height),
+        width: m.width,
+        height: m.height
+      })
+    }
+  }
+
+  var curKey = formatResolutionValue(currentWidth, currentHeight)
+  if (!seen[curKey] && Number(currentWidth) > 0 && Number(currentHeight) > 0) {
+    list.push({
+      value: curKey,
+      label: formatResolutionLabel(currentWidth, currentHeight),
+      width: Math.round(Number(currentWidth)),
+      height: Math.round(Number(currentHeight))
+    })
+  }
+
+  list.sort(function(a, b) {
+    var areaDiff = (b.width * b.height) - (a.width * a.height)
+    if (areaDiff !== 0) return areaDiff
+    return b.width - a.width
+  })
+
+  return list
+}
+
+function refreshOptionsFor(modeOptions, width, height, currentRefresh) {
+  var w = Math.round(Number(width) || 1920)
+  var h = Math.round(Number(height) || 1080)
+  var seen = {}
+  var list = []
+
+  if (Array.isArray(modeOptions)) {
+    for (var i = 0; i < modeOptions.length; i++) {
+      var m = modeOptions[i]
+      if (!m || m.width !== w || m.height !== h) continue
+      var rounded = Math.round(m.refresh)
+      if (seen[rounded]) continue
+      seen[rounded] = true
+      list.push({
+        value: formatRefreshValue(m.refresh),
+        label: formatRefreshLabel(m.refresh),
+        refresh: m.refresh
+      })
+    }
+  }
+
+  var curRounded = Math.round(Number(currentRefresh) || 60)
+  if (!seen[curRounded] && list.length === 0) {
+    list.push({
+      value: formatRefreshValue(currentRefresh),
+      label: formatRefreshLabel(currentRefresh),
+      refresh: Number(currentRefresh) || 60
+    })
+  }
+
+  list.sort(function(a, b) { return b.refresh - a.refresh })
+  return list
+}
+
+function pickRefreshForResolution(modeOptions, width, height, preferredRefresh) {
+  var rates = refreshOptionsFor(modeOptions, width, height, preferredRefresh)
+  if (rates.length === 0) return Number(preferredRefresh) || 60
+  for (var i = 0; i < rates.length; i++) {
+    if (Math.abs(rates[i].refresh - Number(preferredRefresh)) < 0.5) return rates[i].refresh
+  }
+  return rates[0].refresh
 }
 
 function detectPrimaryName(displays, xrandrPrimary) {
@@ -284,13 +387,12 @@ function parseState(raw) {
     if (transform < 0) transform += 4
 
     var modeOptions = parseModeOptions(d.availableModes, width, height, refreshRate)
-    var curMode = formatModeValue(width, height, refreshRate)
-    // Match closest option value if rounding differs slightly (e.g. 59.94 vs 60.00)
-    var matchedMode = curMode
+    // Snap reported float refresh (e.g. 144.00101) to the matching availableMode entry
+    var matchedRefresh = refreshRate
     for (var m = 0; m < modeOptions.length; m++) {
       if (modeOptions[m].width === width && modeOptions[m].height === height
-          && Math.abs(modeOptions[m].refresh - refreshRate) < 0.05) {
-        matchedMode = modeOptions[m].value
+          && Math.abs(modeOptions[m].refresh - refreshRate) < 0.5) {
+        matchedRefresh = modeOptions[m].refresh
         break
       }
     }
@@ -301,8 +403,10 @@ function parseState(raw) {
       description: sanitizeText(d.description || ""),
       width: width,
       height: height,
-      refreshRate: refreshRate,
-      mode: matchedMode,
+      refreshRate: matchedRefresh,
+      resolution: formatResolutionValue(width, height),
+      refreshValue: formatRefreshValue(matchedRefresh),
+      mode: formatModeValue(width, height, matchedRefresh),
       modeOptions: modeOptions,
       x: Math.round(Number(d.x) || 0),
       y: Math.round(Number(d.y) || 0),
@@ -338,7 +442,9 @@ function cloneDisplays(displays) {
       width: d.width,
       height: d.height,
       refreshRate: d.refreshRate,
-      mode: d.mode,
+      resolution: d.resolution || formatResolutionValue(d.width, d.height),
+      refreshValue: d.refreshValue || formatRefreshValue(d.refreshRate),
+      mode: d.mode || formatModeValue(d.width, d.height, d.refreshRate),
       modeOptions: d.modeOptions,
       x: Math.round(Number(d.x) || 0),
       y: Math.round(Number(d.y) || 0),
@@ -397,16 +503,14 @@ function computeViewport(displays, canvasWidth, canvasHeight, padding) {
     return { scale: 0.05, offsetX: cw / 2, offsetY: ch / 2, minX: 0, minY: 0, maxX: 1920, maxY: 1080 }
   }
 
-  // Add breathing margin in logical space so dragging a monitor to another side has room
   var spanW = Math.max(600, maxX - minX)
   var spanH = Math.max(400, maxY - minY)
   var availW = Math.max(40, cw - pad * 2)
   var availH = Math.max(40, ch - pad * 2)
 
   var scale = Math.min(availW / spanW, availH / spanH)
-  // Keep a sane cap so a single monitor doesn't fill 100% edge-to-edge
   if (count === 1) scale = scale * 0.78
-  else scale = scale * 0.86
+  else scale = scale * 0.84
 
   var centerX = (minX + maxX) / 2
   var centerY = (minY + maxY) / 2
@@ -422,6 +526,65 @@ function computeViewport(displays, canvasWidth, canvasHeight, padding) {
   }
 }
 
+function rectsOverlap(ax, ay, aw, ah, bx, by, bw, bh) {
+  return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by
+}
+
+function clampOverlapRange(pos, size, otherPos, otherSize, minContact) {
+  var contact = Math.min(minContact, size * 0.5, otherSize * 0.5)
+  var lo = otherPos - size + contact
+  var hi = otherPos + otherSize - contact
+  if (pos < lo) return Math.round(lo)
+  if (pos > hi) return Math.round(hi)
+  return Math.round(pos)
+}
+
+function overlapsAnyOther(x, y, size, others) {
+  for (var i = 0; i < others.length; i++) {
+    var o = others[i]
+    var os = logicalSize(o)
+    if (rectsOverlap(x, y, size.width, size.height, o.x, o.y, os.width, os.height)) {
+      return true
+    }
+  }
+  return false
+}
+
+// Find the closest non-overlapping edge-contact position for a box of `size`
+// near `(targetX, targetY)` against `others`.
+function nearestEdgePosition(targetX, targetY, size, others) {
+  var minContact = 120
+  var best = null
+  var bestDistSq = Infinity
+
+  for (var j = 0; j < others.length; j++) {
+    var o = others[j]
+    var os = logicalSize(o)
+
+    var candidates = [
+      { x: o.x + os.width, y: clampOverlapRange(targetY, size.height, o.y, os.height, minContact) },
+      { x: o.x - size.width, y: clampOverlapRange(targetY, size.height, o.y, os.height, minContact) },
+      { x: clampOverlapRange(targetX, size.width, o.x, os.width, minContact), y: o.y + os.height },
+      { x: clampOverlapRange(targetX, size.width, o.x, os.width, minContact), y: o.y - size.height }
+    ]
+
+    for (var c = 0; c < candidates.length; c++) {
+      var cand = candidates[c]
+      if (overlapsAnyOther(cand.x, cand.y, size, others)) continue
+      var dx = cand.x - targetX
+      var dy = cand.y - targetY
+      var distSq = dx * dx + dy * dy
+      if (distSq < bestDistSq) {
+        bestDistSq = distSq
+        best = cand
+      }
+    }
+  }
+
+  return best
+}
+
+// Live drag snapping that ALSO prevents overlapping other monitors while dragging.
 function snapPosition(displays, draggedName, rawX, rawY, threshold) {
   var snapDist = Number(threshold) > 0 ? Number(threshold) : 140
   var dragged = null
@@ -439,12 +602,25 @@ function snapPosition(displays, draggedName, rawX, rawY, threshold) {
   }
 
   var ds = logicalSize(dragged)
+
+  // First, if the raw drag position overlaps any other display, slide it out
+  // onto the nearest non-overlapping neighbor edge (like Windows Display Settings).
+  var baseX = rawX
+  var baseY = rawY
+  if (overlapsAnyOther(baseX, baseY, ds, others)) {
+    var pushed = nearestEdgePosition(baseX, baseY, ds, others)
+    if (pushed) {
+      baseX = pushed.x
+      baseY = pushed.y
+    }
+  }
+
   var bestDx = snapDist + 1
-  var snappedX = rawX
+  var snappedX = baseX
   var xGuide = null
 
   var bestDy = snapDist + 1
-  var snappedY = rawY
+  var snappedY = baseY
   var yGuide = null
 
   for (var j = 0; j < others.length; j++) {
@@ -452,15 +628,15 @@ function snapPosition(displays, draggedName, rawX, rawY, threshold) {
     var os = logicalSize(o)
 
     var xCandidates = [
-      { target: o.x + os.width, guide: o.x + os.width },              // left edge touches neighbor right
-      { target: o.x - ds.width, guide: o.x },                         // right edge touches neighbor left
-      { target: o.x, guide: o.x },                                    // left-aligned
-      { target: o.x + os.width - ds.width, guide: o.x + os.width },   // right-aligned
-      { target: o.x + (os.width - ds.width) / 2, guide: o.x + os.width / 2 } // center-aligned
+      { target: o.x + os.width, guide: o.x + os.width },
+      { target: o.x - ds.width, guide: o.x },
+      { target: o.x, guide: o.x },
+      { target: o.x + os.width - ds.width, guide: o.x + os.width },
+      { target: o.x + (os.width - ds.width) / 2, guide: o.x + os.width / 2 }
     ]
 
     for (var xi = 0; xi < xCandidates.length; xi++) {
-      var dx = Math.abs(rawX - xCandidates[xi].target)
+      var dx = Math.abs(baseX - xCandidates[xi].target)
       if (dx < bestDx) {
         bestDx = dx
         snappedX = xCandidates[xi].target
@@ -469,15 +645,15 @@ function snapPosition(displays, draggedName, rawX, rawY, threshold) {
     }
 
     var yCandidates = [
-      { target: o.y + os.height, guide: o.y + os.height },            // top edge touches neighbor bottom
-      { target: o.y - ds.height, guide: o.y },                        // bottom edge touches neighbor top
-      { target: o.y, guide: o.y },                                    // top-aligned
-      { target: o.y + os.height - ds.height, guide: o.y + os.height },// bottom-aligned
-      { target: o.y + (os.height - ds.height) / 2, guide: o.y + os.height / 2 } // middle-aligned
+      { target: o.y + os.height, guide: o.y + os.height },
+      { target: o.y - ds.height, guide: o.y },
+      { target: o.y, guide: o.y },
+      { target: o.y + os.height - ds.height, guide: o.y + os.height },
+      { target: o.y + (os.height - ds.height) / 2, guide: o.y + os.height / 2 }
     ]
 
     for (var yi = 0; yi < yCandidates.length; yi++) {
-      var dy = Math.abs(rawY - yCandidates[yi].target)
+      var dy = Math.abs(baseY - yCandidates[yi].target)
       if (dy < bestDy) {
         bestDy = dy
         snappedY = yCandidates[yi].target
@@ -486,32 +662,31 @@ function snapPosition(displays, draggedName, rawX, rawY, threshold) {
     }
   }
 
-  var guides = []
-  if (bestDx <= snapDist && xGuide !== null) guides.push({ orientation: "v", pos: Math.round(xGuide) })
-  if (bestDy <= snapDist && yGuide !== null) guides.push({ orientation: "h", pos: Math.round(yGuide) })
+  var finalX = Math.round(bestDx <= snapDist ? snappedX : baseX)
+  var finalY = Math.round(bestDy <= snapDist ? snappedY : baseY)
 
-  return {
-    x: Math.round(bestDx <= snapDist ? snappedX : rawX),
-    y: Math.round(bestDy <= snapDist ? snappedY : rawY),
-    guides: guides
+  // Ensure snapping itself didn't pull the tile into an overlap.
+  if (overlapsAnyOther(finalX, finalY, ds, others)) {
+    var safe = nearestEdgePosition(finalX, finalY, ds, others)
+    if (safe) {
+      finalX = Math.round(safe.x)
+      finalY = Math.round(safe.y)
+    }
   }
+
+  var guides = []
+  if (bestDx <= snapDist && xGuide !== null && Math.abs(finalX - snappedX) <= 1) {
+    guides.push({ orientation: "v", pos: Math.round(xGuide) })
+  }
+  if (bestDy <= snapDist && yGuide !== null && Math.abs(finalY - snappedY) <= 1) {
+    guides.push({ orientation: "h", pos: Math.round(yGuide) })
+  }
+
+  return { x: finalX, y: finalY, guides: guides }
 }
 
-function rectsOverlap(ax, ay, aw, ah, bx, by, bw, bh) {
-  return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by
-}
-
-function clampOverlapRange(pos, size, otherPos, otherSize, minContact) {
-  var contact = Math.min(minContact, size * 0.5, otherSize * 0.5)
-  var lo = otherPos - size + contact
-  var hi = otherPos + otherSize - contact
-  if (pos < lo) return Math.round(lo)
-  if (pos > hi) return Math.round(hi)
-  return Math.round(pos)
-}
-
-// Snap movedName cleanly against its nearest neighbor with zero overlap and
-// guaranteed edge contact so the pointer can always cross between displays.
+// Snap movedName cleanly flush against its nearest neighbor with zero overlap
+// and guaranteed edge contact so the pointer can always cross between displays.
 function resolveDropLayout(displays, movedName) {
   var list = cloneDisplays(displays)
   var moved = null
@@ -526,70 +701,65 @@ function resolveDropLayout(displays, movedName) {
   if (!moved || others.length === 0) return list
 
   var ms = logicalSize(moved)
-  var minContact = 120
-  var bestCandidate = null
-  var bestDistSq = Infinity
+  var best = nearestEdgePosition(moved.x, moved.y, ms, others)
+  if (best) {
+    moved.x = Math.round(best.x)
+    moved.y = Math.round(best.y)
+  }
 
-  for (var j = 0; j < others.length; j++) {
-    var o = others[j]
-    var os = logicalSize(o)
+  return list
+}
 
-    var candidates = [
-      // Right of neighbor
-      {
-        x: o.x + os.width,
-        y: clampOverlapRange(moved.y, ms.height, o.y, os.height, minContact)
-      },
-      // Left of neighbor
-      {
-        x: o.x - ms.width,
-        y: clampOverlapRange(moved.y, ms.height, o.y, os.height, minContact)
-      },
-      // Below neighbor
-      {
-        x: clampOverlapRange(moved.x, ms.width, o.x, os.width, minContact),
-        y: o.y + os.height
-      },
-      // Above neighbor
-      {
-        x: clampOverlapRange(moved.x, ms.width, o.x, os.width, minContact),
-        y: o.y - ms.height
-      }
-    ]
-
-    for (var c = 0; c < candidates.length; c++) {
-      var cand = candidates[c]
-      var overlapsAny = false
-      for (var k = 0; k < others.length; k++) {
-        var ok = others[k]
-        var oks = logicalSize(ok)
-        if (rectsOverlap(cand.x, cand.y, ms.width, ms.height, ok.x, ok.y, oks.width, oks.height)) {
-          overlapsAny = true
-          break
-        }
-      }
-      if (overlapsAny) continue
-
-      var dx = cand.x - moved.x
-      var dy = cand.y - moved.y
-      var distSq = dx * dx + dy * dy
-      if (distSq < bestDistSq) {
-        bestDistSq = distSq
-        bestCandidate = cand
+function hasAnyOverlap(displays) {
+  var enabled = []
+  for (var i = 0; i < displays.length; i++) {
+    if (displays[i] && displays[i].enabled) enabled.push(displays[i])
+  }
+  for (var a = 0; a < enabled.length; a++) {
+    var sa = logicalSize(enabled[a])
+    for (var b = a + 1; b < enabled.length; b++) {
+      var sb = logicalSize(enabled[b])
+      if (rectsOverlap(enabled[a].x, enabled[a].y, sa.width, sa.height, enabled[b].x, enabled[b].y, sb.width, sb.height)) {
+        return true
       }
     }
   }
+  return false
+}
 
-  if (bestCandidate) {
-    moved.x = Math.round(bestCandidate.x)
-    moved.y = Math.round(bestCandidate.y)
+// Guarantee zero overlaps across all enabled monitors (anchoring primary first).
+function resolveAllOverlaps(displays) {
+  var list = cloneDisplays(displays)
+  if (!hasAnyOverlap(list)) return list
+
+  var placed = []
+  // Place primary first, then remaining enabled displays
+  var order = []
+  for (var i = 0; i < list.length; i++) {
+    if (list[i].enabled && list[i].primary) order.push(list[i])
+  }
+  for (var j = 0; j < list.length; j++) {
+    if (list[j].enabled && !list[j].primary) order.push(list[j])
+  }
+
+  for (var k = 0; k < order.length; k++) {
+    var cur = order[k]
+    var sz = logicalSize(cur)
+    if (placed.length > 0 && overlapsAnyOther(cur.x, cur.y, sz, placed)) {
+      var safe = nearestEdgePosition(cur.x, cur.y, sz, placed)
+      if (safe) {
+        cur.x = Math.round(safe.x)
+        cur.y = Math.round(safe.y)
+      }
+    }
+    placed.push(cur)
   }
 
   return list
 }
 
 function normalizeOrigin(displays) {
-  var list = cloneDisplays(displays)
+  var list = resolveAllOverlaps(displays)
   var anchor = null
 
   for (var i = 0; i < list.length; i++) {
@@ -631,7 +801,7 @@ function serializeForApply(displays) {
       width: Math.round(d.width),
       height: Math.round(d.height),
       refreshRate: Number(d.refreshRate) || 60,
-      mode: d.mode || "preferred",
+      mode: formatModeValue(d.width, d.height, d.refreshRate),
       scale: Number(d.scale) || 1,
       transform: Math.round(d.transform) % 4
     }
@@ -651,9 +821,16 @@ if (typeof module !== "undefined") {
     logicalSize: logicalSize,
     orientationLabel: orientationLabel,
     formatModeValue: formatModeValue,
-    formatModeLabel: formatModeLabel,
+    formatResolutionValue: formatResolutionValue,
+    formatResolutionLabel: formatResolutionLabel,
+    formatRefreshValue: formatRefreshValue,
+    formatRefreshLabel: formatRefreshLabel,
     parseModeString: parseModeString,
+    parseResolutionString: parseResolutionString,
     parseModeOptions: parseModeOptions,
+    resolutionOptionsFor: resolutionOptionsFor,
+    refreshOptionsFor: refreshOptionsFor,
+    pickRefreshForResolution: pickRefreshForResolution,
     detectPrimaryName: detectPrimaryName,
     parseState: parseState,
     cloneDisplays: cloneDisplays,
@@ -661,6 +838,8 @@ if (typeof module !== "undefined") {
     computeViewport: computeViewport,
     snapPosition: snapPosition,
     resolveDropLayout: resolveDropLayout,
+    hasAnyOverlap: hasAnyOverlap,
+    resolveAllOverlaps: resolveAllOverlaps,
     normalizeOrigin: normalizeOrigin,
     serializeForApply: serializeForApply
   }

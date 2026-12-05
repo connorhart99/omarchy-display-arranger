@@ -17,6 +17,10 @@ Panel {
   readonly property string readStateScript: pluginDir + "/read-state.sh"
   readonly property string applyLayoutScript: pluginDir + "/apply-layout.sh"
 
+  // Shared control height so every button and dropdown in the panel matches.
+  readonly property int controlHeight: Style.spacing.controlHeight
+  readonly property int formLabelWidth: Style.space(86)
+
   property int brightnessPercent: 0
   property int pendingBrightnessPercent: 0
   property bool brightnessSetQueued: false
@@ -31,8 +35,11 @@ Panel {
   property bool applyingLayout: false
   property string applyError: ""
 
-  // Active drag state on the arrangement canvas.
+  // Active drag state on the arrangement canvas. Stored as scalars so the
+  // Repeater never destroys/recreates the dragged tile mid-drag.
   property string draggingName: ""
+  property real dragLiveX: 0
+  property real dragLiveY: 0
   property var dragViewport: null
   property var snapGuides: []
 
@@ -47,6 +54,18 @@ Panel {
       if (draftDisplays[i] && draftDisplays[i].name === selectedMonitorName) return draftDisplays[i]
     }
     return draftDisplays[0]
+  }
+
+  readonly property var selectedResolutionOptions: {
+    var d = selectedDisplay
+    if (!d) return []
+    return Model.resolutionOptionsFor(d.modeOptions, d.width, d.height)
+  }
+
+  readonly property var selectedRefreshOptions: {
+    var d = selectedDisplay
+    if (!d) return []
+    return Model.refreshOptionsFor(d.modeOptions, d.width, d.height, d.refreshRate)
   }
 
   readonly property int draftEnabledCount: {
@@ -224,17 +243,29 @@ Panel {
     }, true)
   }
 
-  function setSelectedMode(modeValue) {
-    var parsed = Model.parseModeString(modeValue)
+  function setSelectedResolution(resValue) {
+    var parsed = Model.parseResolutionString(resValue)
     if (!parsed) return
     updateSelectedDisplay(function(d) {
       d.width = parsed.width
       d.height = parsed.height
-      d.refreshRate = parsed.refresh
-      d.mode = parsed.value
+      d.resolution = Model.formatResolutionValue(d.width, d.height)
+      d.refreshRate = Model.pickRefreshForResolution(d.modeOptions, d.width, d.height, d.refreshRate)
+      d.refreshValue = Model.formatRefreshValue(d.refreshRate)
+      d.mode = Model.formatModeValue(d.width, d.height, d.refreshRate)
       var eff = Number(Model.cleanScale(d.scale, d.width, d.height))
       if (isFinite(eff) && eff > 0) d.scale = eff
     }, true)
+  }
+
+  function setSelectedRefresh(refreshStr) {
+    var rate = parseFloat(refreshStr)
+    if (!isFinite(rate) || rate <= 0) return
+    updateSelectedDisplay(function(d) {
+      d.refreshRate = rate
+      d.refreshValue = Model.formatRefreshValue(rate)
+      d.mode = Model.formatModeValue(d.width, d.height, rate)
+    }, false)
   }
 
   function toggleSelectedEnabled() {
@@ -273,21 +304,16 @@ Panel {
     applyProc.running = true
   }
 
-  function updateDraggedPosition(name, snappedX, snappedY, guides) {
+  function finishDrag(name) {
     var next = Model.cloneDisplays(root.draftDisplays)
     for (var i = 0; i < next.length; i++) {
       if (next[i].name === name) {
-        next[i].x = Math.round(snappedX)
-        next[i].y = Math.round(snappedY)
+        next[i].x = Math.round(root.dragLiveX)
+        next[i].y = Math.round(root.dragLiveY)
         break
       }
     }
-    root.snapGuides = guides || []
-    root.draftDisplays = next
-  }
-
-  function finishDrag(name) {
-    var resolved = Model.resolveDropLayout(root.draftDisplays, name)
+    var resolved = Model.resolveDropLayout(next, name)
     var normalized = Model.normalizeOrigin(resolved)
     root.draggingName = ""
     root.dragViewport = null
@@ -398,7 +424,6 @@ Panel {
     onRunningChanged: {
       if (running) return
       root.applyingLayout = false
-      // Sync liveDisplays optimistically, then refresh authoritative state from Hyprland.
       if (root.applyError === "") {
         root.liveDisplays = Model.cloneDisplays(root.draftDisplays)
       }
@@ -408,7 +433,7 @@ Panel {
 
   Timer {
     id: postApplyRefresh
-    interval: 220
+    interval: 260
     repeat: false
     onTriggered: root.refresh()
   }
@@ -477,7 +502,7 @@ Panel {
     open: root.opened
     focusTarget: panel.loadedContent
     contentWidth: panel.fittedContentWidth(Style.space(420))
-    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(660))
+    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(690))
 
     content: PanelKeyCatcher {
       id: keyCatcher
@@ -673,8 +698,8 @@ Panel {
                   z: isDragging ? 20 : (isSelected ? 10 : 1)
                   radius: Math.max(2, Style.cornerRadius)
 
-                  x: Math.round(vp.offsetX + modelData.x * vp.scale)
-                  y: Math.round(vp.offsetY + modelData.y * vp.scale)
+                  x: Math.round(vp.offsetX + (isDragging ? root.dragLiveX : modelData.x) * vp.scale)
+                  y: Math.round(vp.offsetY + (isDragging ? root.dragLiveY : modelData.y) * vp.scale)
                   width: Math.max(Style.space(42), Math.round(lsize.width * vp.scale))
                   height: Math.max(Style.space(34), Math.round(lsize.height * vp.scale))
 
@@ -721,6 +746,7 @@ Panel {
                       font.family: root.bar.fontFamily
                       font.pixelSize: Style.font.caption
                       font.bold: true
+                      anchors.verticalCenter: parent.verticalCenter
                     }
 
                     Text {
@@ -730,6 +756,7 @@ Panel {
                       color: Commons.Color.accent
                       font.family: root.bar.fontFamily
                       font.pixelSize: Style.font.caption
+                      anchors.verticalCenter: parent.verticalCenter
                     }
                   }
 
@@ -802,6 +829,8 @@ Panel {
                       pressSceneY = pt.y
                       startLogicalX = tile.modelData.x
                       startLogicalY = tile.modelData.y
+                      root.dragLiveX = startLogicalX
+                      root.dragLiveY = startLogicalY
                       root.dragViewport = arrangementCanvas.liveViewport
                       root.draggingName = tile.modelData.name
                       root.snapGuides = []
@@ -820,7 +849,9 @@ Panel {
                       var rawY = startLogicalY + dyPx / vp.scale
                       var snapThreshold = Math.max(80, Math.round(14 / vp.scale))
                       var snapped = Model.snapPosition(root.draftDisplays, tile.modelData.name, rawX, rawY, snapThreshold)
-                      root.updateDraggedPosition(tile.modelData.name, snapped.x, snapped.y, snapped.guides)
+                      root.dragLiveX = snapped.x
+                      root.dragLiveY = snapped.y
+                      root.snapGuides = snapped.guides
                     }
 
                     onReleased: {
@@ -837,9 +868,13 @@ Panel {
 
                     onCanceled: {
                       if (root.draggingName === tile.modelData.name) {
-                        root.draggingName = ""
-                        root.dragViewport = null
-                        root.snapGuides = []
+                        if (moved) {
+                          root.finishDrag(tile.modelData.name)
+                        } else {
+                          root.draggingName = ""
+                          root.dragViewport = null
+                          root.snapGuides = []
+                        }
                       }
                     }
                   }
@@ -865,27 +900,30 @@ Panel {
                   bordered: true
                   selected: modelData.name === root.selectedMonitorName
                   opacity: 0.72
+                  height: root.controlHeight
                   horizontalPadding: Style.spacing.sm
-                  verticalPadding: Style.spacing.xs
+                  verticalPadding: 0
                   onClicked: root.selectedMonitorName = modelData.name
                 }
               }
             }
 
-            // Apply / Reset bar (appears smoothly when there are unsaved changes)
+            // Apply / Reset bar (appears when dragging or when changes are pending)
             Item {
-              visible: root.hasPendingChanges || root.applyError !== ""
+              visible: root.hasPendingChanges || root.draggingName !== "" || root.applyError !== ""
               width: parent.width
-              implicitHeight: Math.max(applyStatusText.implicitHeight, applyButtonsRow.implicitHeight)
+              implicitHeight: root.controlHeight
 
               Text {
                 id: applyStatusText
                 textFormat: Text.PlainText
                 text: root.applyError !== ""
                   ? root.applyError
-                  : (root.selectedDisplay
-                    ? (root.selectedDisplay.name + " · " + root.selectedDisplay.x + ", " + root.selectedDisplay.y)
-                    : "")
+                  : (root.draggingName !== ""
+                    ? (root.draggingName + " · " + Math.round(root.dragLiveX) + ", " + Math.round(root.dragLiveY))
+                    : (root.selectedDisplay
+                      ? (root.selectedDisplay.name + " · " + root.selectedDisplay.x + ", " + root.selectedDisplay.y)
+                      : ""))
                 color: root.applyError !== "" ? Commons.Color.urgent : Qt.darker(root.bar.foreground, 1.4)
                 font.family: root.bar.fontFamily
                 font.pixelSize: Style.font.caption
@@ -900,7 +938,7 @@ Panel {
                 id: applyButtonsRow
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.spacing.sm
+                spacing: Style.spacing.xs
 
                 Button {
                   text: "Reset"
@@ -908,9 +946,10 @@ Panel {
                   foreground: root.bar.foreground
                   fontFamily: root.bar.fontFamily
                   bordered: true
-                  enabled: !root.applyingLayout && root.hasPendingChanges
+                  height: root.controlHeight
                   horizontalPadding: Style.spacing.md
-                  verticalPadding: Style.spacing.controlPaddingY
+                  verticalPadding: 0
+                  enabled: !root.applyingLayout && root.hasPendingChanges
                   onClicked: root.resetDraft()
                 }
 
@@ -922,9 +961,10 @@ Panel {
                   fontFamily: root.bar.fontFamily
                   bordered: true
                   selected: true
-                  enabled: !root.applyingLayout && root.hasPendingChanges
+                  height: root.controlHeight
                   horizontalPadding: Style.spacing.md
-                  verticalPadding: Style.spacing.controlPaddingY
+                  verticalPadding: 0
+                  enabled: !root.applyingLayout && root.hasPendingChanges
                   onClicked: root.applyLayout()
                 }
               }
@@ -940,12 +980,12 @@ Panel {
           Column {
             visible: root.selectedDisplay !== null
             width: parent.width
-            spacing: Style.space(10)
+            spacing: Style.space(8)
 
             // Selected display header + Main / Enable actions
             Item {
               width: parent.width
-              implicitHeight: Math.max(selectedHeader.implicitHeight, selectedActions.implicitHeight)
+              implicitHeight: Math.max(selectedHeader.implicitHeight, root.controlHeight)
 
               PanelSectionHeader {
                 id: selectedHeader
@@ -970,15 +1010,19 @@ Panel {
 
                 Button {
                   visible: root.draftDisplays.length > 1 && root.selectedDisplay !== null && root.selectedDisplay.enabled
-                  text: root.selectedDisplay && root.selectedDisplay.primary ? "★ Main" : "Set main"
+                  readonly property bool isPrimary: root.selectedDisplay !== null && root.selectedDisplay.primary
+                  iconText: isPrimary ? "★" : ""
+                  iconSize: Style.font.caption
+                  text: isPrimary ? "Main" : "Set main"
                   fontSize: Style.font.caption
                   foreground: root.bar.foreground
                   accent: Commons.Color.accent
                   fontFamily: root.bar.fontFamily
                   bordered: true
-                  selected: root.selectedDisplay !== null && root.selectedDisplay.primary
+                  selected: isPrimary
+                  height: root.controlHeight
                   horizontalPadding: Style.spacing.sm
-                  verticalPadding: Style.spacing.xs
+                  verticalPadding: 0
                   tooltipText: "Anchor coordinates at (0, 0) and set XWayland primary display"
                   onClicked: root.setSelectedPrimary()
                 }
@@ -993,8 +1037,9 @@ Panel {
                   bordered: true
                   active: root.selectedDisplay !== null && root.selectedDisplay.enabled
                   enabled: root.selectedDisplay !== null && (!root.selectedDisplay.enabled || root.draftEnabledCount > 1)
+                  height: root.controlHeight
                   horizontalPadding: Style.spacing.sm
-                  verticalPadding: Style.spacing.xs
+                  verticalPadding: 0
                   onClicked: root.toggleSelectedEnabled()
                 }
               }
@@ -1013,72 +1058,123 @@ Panel {
                 font.family: root.bar.fontFamily
                 font.pixelSize: Style.font.caption
                 font.bold: true
-                width: Style.space(82)
+                width: root.formLabelWidth
                 anchors.verticalCenter: parent.verticalCenter
               }
 
-              ButtonGroup {
-                id: orientationGroup
-                options: root.orientationOptions
-                value: root.selectedDisplay ? String(root.selectedDisplay.transform) : "0"
-                foreground: root.bar.foreground
-                accent: Commons.Color.accent
-                fontFamily: root.bar.fontFamily
-                fontSize: Style.font.caption
+              Grid {
+                id: orientationGrid
+                width: parent.width - root.formLabelWidth - Style.space(8)
+                columns: root.orientationOptions.length
                 spacing: Style.spacing.xs
-                focusable: false
-                onChanged: function(v) { root.setSelectedOrientation(v) }
+
+                readonly property real cellWidth: (width - spacing * (columns - 1)) / columns
+
+                Repeater {
+                  model: root.orientationOptions
+
+                  Button {
+                    required property var modelData
+                    width: orientationGrid.cellWidth
+                    height: root.controlHeight
+                    text: modelData.label
+                    tooltipText: modelData.tooltip
+                    fontSize: Style.font.caption
+                    foreground: root.bar.foreground
+                    accent: Commons.Color.accent
+                    fontFamily: root.bar.fontFamily
+                    bordered: true
+                    selected: root.selectedDisplay !== null && String(root.selectedDisplay.transform) === modelData.value
+                    horizontalPadding: Style.spacing.xs
+                    verticalPadding: 0
+                    onClicked: root.setSelectedOrientation(modelData.value)
+                  }
+                }
               }
             }
 
-            // Resolution & Refresh Rate
+            // Resolution
             Row {
               visible: root.selectedDisplay !== null && root.selectedDisplay.enabled
-                && root.selectedDisplay.modeOptions && root.selectedDisplay.modeOptions.length > 0
+                && root.selectedResolutionOptions.length > 0
               width: parent.width
               spacing: Style.space(8)
 
               Text {
                 textFormat: Text.PlainText
-                text: "Mode"
+                text: "Resolution"
                 color: Qt.darker(root.bar.foreground, 1.35)
                 font.family: root.bar.fontFamily
                 font.pixelSize: Style.font.caption
                 font.bold: true
-                width: Style.space(82)
+                width: root.formLabelWidth
                 anchors.verticalCenter: parent.verticalCenter
               }
 
               Dropdown {
-                id: modeDropdown
+                id: resolutionDropdown
                 showLabel: false
-                width: parent.width - Style.space(82) - Style.space(8)
-                options: root.selectedDisplay ? root.selectedDisplay.modeOptions : []
-                value: root.selectedDisplay ? root.selectedDisplay.mode : ""
+                rowHeight: root.controlHeight
+                width: parent.width - root.formLabelWidth - Style.space(8)
+                options: root.selectedResolutionOptions
+                value: root.selectedDisplay ? root.selectedDisplay.resolution : ""
                 foreground: root.bar.foreground
                 fontFamily: root.bar.fontFamily
-                onChanged: function(v) { root.setSelectedMode(v) }
+                onChanged: function(v) { root.setSelectedResolution(v) }
               }
             }
 
-            // Scale (targets selected display)
-            Column {
+            // Refresh Rate (Hz)
+            Row {
               visible: root.selectedDisplay !== null && root.selectedDisplay.enabled
+                && root.selectedRefreshOptions.length > 0
               width: parent.width
-              spacing: Style.space(6)
+              spacing: Style.space(8)
 
               Text {
                 textFormat: Text.PlainText
-                text: Commons.I18n.t("monitor.scale")
+                text: "Refresh rate"
                 color: Qt.darker(root.bar.foreground, 1.35)
                 font.family: root.bar.fontFamily
                 font.pixelSize: Style.font.caption
                 font.bold: true
+                width: root.formLabelWidth
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Dropdown {
+                id: refreshDropdown
+                showLabel: false
+                rowHeight: root.controlHeight
+                width: parent.width - root.formLabelWidth - Style.space(8)
+                options: root.selectedRefreshOptions
+                value: root.selectedDisplay ? root.selectedDisplay.refreshValue : ""
+                foreground: root.bar.foreground
+                fontFamily: root.bar.fontFamily
+                onChanged: function(v) { root.setSelectedRefresh(v) }
+              }
+            }
+
+            // Scale (targets selected display)
+            Row {
+              visible: root.selectedDisplay !== null && root.selectedDisplay.enabled
+              width: parent.width
+              spacing: Style.space(8)
+
+              Text {
+                textFormat: Text.PlainText
+                text: "Scale"
+                color: Qt.darker(root.bar.foreground, 1.35)
+                font.family: root.bar.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                width: root.formLabelWidth
+                anchors.verticalCenter: parent.verticalCenter
               }
 
               Grid {
                 id: scaleRow
-                width: parent.width
+                width: parent.width - root.formLabelWidth - Style.space(8)
                 columns: root.scaleValues.length
                 spacing: Style.spacing.xs
 
@@ -1232,8 +1328,9 @@ Panel {
     fontSize: Style.font.caption
     foreground: root.bar.foreground
     fontFamily: root.bar.fontFamily
-    horizontalPadding: Style.spacing.sm
-    verticalPadding: Style.spacing.controlPaddingY
+    height: root.controlHeight
+    horizontalPadding: Style.spacing.xs
+    verticalPadding: 0
     bordered: true
 
     active: root.activeScaleIndex() === scaleIndex

@@ -33,7 +33,6 @@ clean_scale() {
 primary_name=$(printf '%s\n' "$payload" | jq -r '([.[] | select(.enabled == true and .primary == true)][0].name) // ([.[] | select(.enabled == true)][0].name) // ""')
 
 lua_rules=()
-eval_cmds=()
 min_scale="999"
 
 while IFS=$'\t' read -r name enabled x y width height refresh mode scale transform primary; do
@@ -65,13 +64,10 @@ while IFS=$'\t' read -r name enabled x y width height refresh mode scale transfo
     fi
 
     rule="hl.monitor({ output = \"$name\", mode = \"$mode_str\", position = \"${x}x${y}\", scale = $eff_scale${transform_part} })"
-    eval_rule="hl.monitor({ output = \"$name\", mode = \"$mode_str\", position = \"${x}x${y}\", scale = $eff_scale, transform = $transform, disabled = false })"
     lua_rules+=("$rule")
-    eval_cmds+=("$eval_rule")
   else
     rule="hl.monitor({ output = \"$name\", disabled = true })"
     lua_rules+=("$rule")
-    eval_cmds+=("$rule")
   fi
 done < <(
   printf '%s\n' "$payload" | jq -r '
@@ -92,20 +88,11 @@ done < <(
   '
 )
 
-# Apply live in Hyprland
-for cmd in "${eval_cmds[@]}"; do
-  hyprctl eval "$cmd" >/dev/null
-done
-
-# Set XWayland primary display for X11 apps and games
-if [[ -n $primary_name && $primary_name =~ ^[A-Za-z0-9._-]+$ ]]; then
-  xrandr --output "$primary_name" --primary >/dev/null 2>&1 || true
-fi
-
 # Compute session GDK_SCALE (nearest integer of lowest enabled monitor scale, min 1)
 gdk_scale=$(awk -v s="$min_scale" 'BEGIN { v = int(s + 0.5); if (v < 1) v = 1; print v }')
 
-# Persist cleanly to ~/.config/hypr/monitors.lua
+# Persist atomically to ~/.config/hypr/monitors.lua, then reload Hyprland once
+# so all monitor positions apply together without transient overlap warnings.
 monitor_lua="$HOME/.config/hypr/monitors.lua"
 target=$(readlink -f "$monitor_lua" 2>/dev/null || echo "$monitor_lua")
 mkdir -p "$(dirname "$target")"
@@ -151,3 +138,11 @@ if [[ -f $target ]]; then
 fi
 mv "$tmp" "$target"
 trap - EXIT
+
+# Apply all monitor rules atomically in one Hyprland reload pass.
+hyprctl reload >/dev/null
+
+# Set XWayland primary display for X11 apps and games.
+if [[ -n $primary_name && $primary_name =~ ^[A-Za-z0-9._-]+$ ]]; then
+  xrandr --output "$primary_name" --primary >/dev/null 2>&1 || true
+fi
