@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "connor.monitor",
+  "name": "Display",
+  "version": "1.0.0",
+  "author": "Connor Hart",
+  "description": "Drag-and-drop display arrangement, orientation, main display, mode, scale, and brightness controls",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Display",
+    "description": "Drag-and-drop display arrangement, orientation, main display, mode, scale, and brightness controls",
+    "category": "System",
+    "defaultSection": "right",
+    "allowMultiple": false
+  },
+  "omarchy": {
+    "clonedFrom": "omarchy.monitor"
+  }
+}
