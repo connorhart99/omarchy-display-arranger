@@ -359,6 +359,8 @@ function parseState(raw) {
     return {
       brightnessAvailable: false,
       brightnessPercent: 0,
+      brightnessOverrides: {},
+      brightnessCapableCount: 0,
       focusedMonitor: "",
       displays: [],
       enabledDisplayCount: 0
@@ -366,12 +368,19 @@ function parseState(raw) {
   }
 
   var brightnessStr = String(data.brightness || "").trim()
-  var brightnessAvailable = brightnessStr !== "" && brightnessStr !== "unavailable" && isFinite(parseInt(brightnessStr, 10))
-  var brightnessPercent = brightnessAvailable ? Math.max(0, Math.min(100, parseInt(brightnessStr, 10))) : 0
+  var legacyBrightnessAvailable = brightnessStr !== "" && brightnessStr !== "unavailable" && isFinite(parseInt(brightnessStr, 10))
+  var legacyBrightnessPercent = legacyBrightnessAvailable ? Math.max(0, Math.min(100, parseInt(brightnessStr, 10))) : 0
+
+  var savedState = (data.brightnessState && typeof data.brightnessState === "object") ? data.brightnessState : {}
+  var savedOverridesRaw = (savedState.overrides && typeof savedState.overrides === "object") ? savedState.overrides : {}
+  var savedMaster = Number(savedState.master)
+  var hasSavedMaster = isFinite(savedMaster) && savedMaster >= 1 && savedMaster <= 100
 
   var rawDisplays = Array.isArray(data.displays) ? data.displays : []
   var displays = []
   var enabledCount = 0
+  var brightnessCapableCount = 0
+  var cleanOverrides = {}
 
   for (var i = 0; i < rawDisplays.length; i++) {
     var d = rawDisplays[i]
@@ -397,8 +406,20 @@ function parseState(raw) {
       }
     }
 
+    var cleanName = sanitizeText(d.name)
+    var hasDispBrightness = d.brightnessAvailable === true
+      && d.brightness !== null
+      && d.brightness !== undefined
+      && isFinite(Number(d.brightness))
+    var dispBrightness = hasDispBrightness
+      ? Math.max(0, Math.min(100, Math.round(Number(d.brightness))))
+      : 0
+    if (enabled && hasDispBrightness) brightnessCapableCount++
+    var isOverridden = savedOverridesRaw[cleanName] === true
+    if (isOverridden) cleanOverrides[cleanName] = true
+
     displays.push({
-      name: sanitizeText(d.name),
+      name: cleanName,
       model: sanitizeText(d.model || ""),
       description: sanitizeText(d.description || ""),
       width: width,
@@ -414,7 +435,10 @@ function parseState(raw) {
       transform: transform,
       focused: d.focused === true,
       enabled: enabled,
-      primary: false
+      primary: false,
+      brightnessAvailable: hasDispBrightness,
+      brightness: dispBrightness,
+      brightnessOverride: isOverridden
     })
   }
 
@@ -423,9 +447,54 @@ function parseState(raw) {
     displays[j].primary = (displays[j].name === primaryName)
   }
 
+  var brightnessAvailable = brightnessCapableCount > 0 || legacyBrightnessAvailable
+  var masterBrightness = legacyBrightnessPercent
+  var pickedMaster = false
+
+  // Prefer live brightness of a non-overridden enabled display (focused, then primary, then first).
+  for (var p1 = 0; p1 < displays.length; p1++) {
+    if (displays[p1].enabled && displays[p1].brightnessAvailable && !displays[p1].brightnessOverride && displays[p1].focused) {
+      masterBrightness = displays[p1].brightness
+      pickedMaster = true
+      break
+    }
+  }
+  if (!pickedMaster) {
+    for (var p2 = 0; p2 < displays.length; p2++) {
+      if (displays[p2].enabled && displays[p2].brightnessAvailable && !displays[p2].brightnessOverride && displays[p2].primary) {
+        masterBrightness = displays[p2].brightness
+        pickedMaster = true
+        break
+      }
+    }
+  }
+  if (!pickedMaster) {
+    for (var p3 = 0; p3 < displays.length; p3++) {
+      if (displays[p3].enabled && displays[p3].brightnessAvailable && !displays[p3].brightnessOverride) {
+        masterBrightness = displays[p3].brightness
+        pickedMaster = true
+        break
+      }
+    }
+  }
+  if (!pickedMaster) {
+    if (hasSavedMaster) {
+      masterBrightness = Math.round(savedMaster)
+    } else {
+      for (var p4 = 0; p4 < displays.length; p4++) {
+        if (displays[p4].enabled && displays[p4].brightnessAvailable) {
+          masterBrightness = displays[p4].brightness
+          break
+        }
+      }
+    }
+  }
+
   return {
     brightnessAvailable: brightnessAvailable,
-    brightnessPercent: brightnessPercent,
+    brightnessPercent: masterBrightness,
+    brightnessOverrides: cleanOverrides,
+    brightnessCapableCount: brightnessCapableCount,
     focusedMonitor: sanitizeText(data.focusedMonitor || ""),
     displays: displays,
     enabledDisplayCount: enabledCount
@@ -452,7 +521,10 @@ function cloneDisplays(displays) {
       transform: Math.round(Number(d.transform) || 0) % 4,
       focused: !!d.focused,
       enabled: !!d.enabled,
-      primary: !!d.primary
+      primary: !!d.primary,
+      brightnessAvailable: !!d.brightnessAvailable,
+      brightness: Math.max(0, Math.min(100, Math.round(Number(d.brightness) || 0))),
+      brightnessOverride: !!d.brightnessOverride
     }
   })
 }
@@ -808,6 +880,58 @@ function serializeForApply(displays) {
   }))
 }
 
+function masterBrightnessTargets(displays, overridesMap) {
+  var targets = []
+  if (!Array.isArray(displays)) return targets
+  var ov = (overridesMap && typeof overridesMap === "object") ? overridesMap : {}
+  for (var i = 0; i < displays.length; i++) {
+    var d = displays[i]
+    if (!d || !d.enabled || !d.brightnessAvailable) continue
+    if (ov[d.name] === true) continue
+    targets.push(d.name)
+  }
+  return targets
+}
+
+function countBrightnessOverrides(displays, overridesMap) {
+  var count = 0
+  if (!Array.isArray(displays)) return 0
+  var ov = (overridesMap && typeof overridesMap === "object") ? overridesMap : {}
+  for (var i = 0; i < displays.length; i++) {
+    var d = displays[i]
+    if (!d || !d.enabled || !d.brightnessAvailable) continue
+    if (ov[d.name] === true) count++
+  }
+  return count
+}
+
+function buildBrightnessPayload(masterPercent, overridesMap, targetsMap) {
+  var cleanOverrides = {}
+  if (overridesMap && typeof overridesMap === "object") {
+    var ovKeys = Object.keys(overridesMap)
+    for (var i = 0; i < ovKeys.length; i++) {
+      if (overridesMap[ovKeys[i]] === true) cleanOverrides[ovKeys[i]] = true
+    }
+  }
+  var targets = []
+  if (targetsMap && typeof targetsMap === "object") {
+    var tKeys = Object.keys(targetsMap)
+    for (var j = 0; j < tKeys.length; j++) {
+      targets.push({
+        monitor: tKeys[j],
+        percent: clampBrightness(targetsMap[tKeys[j]])
+      })
+    }
+  }
+  return JSON.stringify({
+    state: {
+      master: clampBrightness(masterPercent),
+      overrides: cleanOverrides
+    },
+    targets: targets
+  })
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
     clampBrightness: clampBrightness,
@@ -841,6 +965,9 @@ if (typeof module !== "undefined") {
     hasAnyOverlap: hasAnyOverlap,
     resolveAllOverlaps: resolveAllOverlaps,
     normalizeOrigin: normalizeOrigin,
-    serializeForApply: serializeForApply
+    serializeForApply: serializeForApply,
+    masterBrightnessTargets: masterBrightnessTargets,
+    countBrightnessOverrides: countBrightnessOverrides,
+    buildBrightnessPayload: buildBrightnessPayload
   }
 }

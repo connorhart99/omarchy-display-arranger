@@ -16,15 +16,18 @@ Panel {
   readonly property string pluginDir: String(Qt.resolvedUrl(".")).replace(/^file:\/\//, "").replace(/\/$/, "")
   readonly property string readStateScript: pluginDir + "/read-state.sh"
   readonly property string applyLayoutScript: pluginDir + "/apply-layout.sh"
+  readonly property string setBrightnessScript: pluginDir + "/set-brightness.sh"
 
   // Shared control height so every button and dropdown in the panel matches.
   readonly property int controlHeight: Style.spacing.controlHeight
   readonly property int formLabelWidth: Style.space(86)
 
   property int brightnessPercent: 0
-  property int pendingBrightnessPercent: 0
-  property bool brightnessSetQueued: false
   property bool brightnessAvailable: false
+  property int brightnessCapableCount: 0
+  property var brightnessOverrides: ({})
+  property var pendingBrightnessTargets: ({})
+  property bool brightnessStateDirty: false
   property string focusedMonitor: ""
 
   // Live displays as reported by Hyprland, and draft displays being arranged.
@@ -55,6 +58,11 @@ Panel {
     }
     return draftDisplays[0]
   }
+
+  readonly property int brightnessOverrideCount: Model.countBrightnessOverrides(liveDisplays, brightnessOverrides)
+  readonly property bool selectedHasBrightness: selectedDisplay !== null && selectedDisplay.enabled && selectedDisplay.brightnessAvailable
+  readonly property bool selectedBrightnessOverridden: selectedDisplay !== null && brightnessOverrides[selectedDisplay.name] === true
+  readonly property int selectedBrightnessPercent: selectedDisplay ? selectedDisplay.brightness : brightnessPercent
 
   readonly property var selectedResolutionOptions: {
     var d = selectedDisplay
@@ -113,7 +121,7 @@ Panel {
   function brightnessIpc(percent) {
     var value = Number(percent)
     root.setBrightness(value)
-    return "got " + root.pendingBrightnessPercent
+    return "got " + root.brightnessPercent
   }
 
   function stateIpc() {
@@ -121,6 +129,7 @@ Panel {
     return JSON.stringify({
       brightness: root.brightnessPercent,
       brightnessAvailable: root.brightnessAvailable,
+      brightnessOverrides: root.brightnessOverrides,
       focusedMonitor: root.focusedMonitor,
       selectedMonitor: root.selectedMonitorName,
       scale: d ? Model.normalizeScale(d.scale) : "",
@@ -145,24 +154,141 @@ Panel {
     if (!stateProc.running) stateProc.running = true
   }
 
-  function setBrightness(value) {
-    var percent = Model.clampBrightness(value)
-    root.brightnessPercent = percent
-    root.pendingBrightnessPercent = percent
+  function brightnessBusy() {
+    return setBrightnessProc.running
+      || brightnessDebounce.running
+      || selectedBrightnessDebounce.running
+      || root.brightnessStateDirty
+      || Object.keys(root.pendingBrightnessTargets).length > 0
+  }
 
-    if (setBrightnessProc.running) {
-      root.brightnessSetQueued = true
-      return
+  function updateDisplaysBrightnessLocal(updatesMap, overrideUpdatesMap) {
+    var nextLive = Model.cloneDisplays(root.liveDisplays)
+    var nextDraft = Model.cloneDisplays(root.draftDisplays)
+    var i, name
+
+    for (i = 0; i < nextLive.length; i++) {
+      name = nextLive[i].name
+      if (updatesMap && updatesMap[name] !== undefined) nextLive[i].brightness = updatesMap[name]
+      if (overrideUpdatesMap && overrideUpdatesMap[name] !== undefined) nextLive[i].brightnessOverride = overrideUpdatesMap[name]
+    }
+    for (i = 0; i < nextDraft.length; i++) {
+      name = nextDraft[i].name
+      if (updatesMap && updatesMap[name] !== undefined) nextDraft[i].brightness = updatesMap[name]
+      if (overrideUpdatesMap && overrideUpdatesMap[name] !== undefined) nextDraft[i].brightnessOverride = overrideUpdatesMap[name]
     }
 
-    root.brightnessSetQueued = false
-    setBrightnessProc.command = ["omarchy-brightness-display", "--no-osd", "--monitor", root.focusedMonitor, percent + "%"]
+    root.liveDisplays = nextLive
+    root.draftDisplays = nextDraft
+  }
+
+  function flushBrightnessWrites() {
+    if (setBrightnessProc.running) return
+    var targetKeys = Object.keys(root.pendingBrightnessTargets)
+    if (!root.brightnessStateDirty && targetKeys.length === 0) return
+
+    var payload = Model.buildBrightnessPayload(root.brightnessPercent, root.brightnessOverrides, root.pendingBrightnessTargets)
+    root.pendingBrightnessTargets = ({})
+    root.brightnessStateDirty = false
+    setBrightnessProc.command = [root.setBrightnessScript, payload]
     setBrightnessProc.running = true
   }
 
-  function previewBrightness(value) {
+  function setMasterBrightness(value) {
+    var percent = Model.clampBrightness(value)
+    root.brightnessPercent = percent
+
+    var targets = Model.masterBrightnessTargets(root.liveDisplays, root.brightnessOverrides)
+    if (targets.length === 0 && root.brightnessCapableCount === 0 && root.focusedMonitor !== "") {
+      targets = [root.focusedMonitor]
+    }
+
+    var nextPending = Object.assign({}, root.pendingBrightnessTargets)
+    var localUpdates = {}
+    for (var i = 0; i < targets.length; i++) {
+      nextPending[targets[i]] = percent
+      localUpdates[targets[i]] = percent
+    }
+
+    if (targets.length > 0) {
+      root.updateDisplaysBrightnessLocal(localUpdates, null)
+    }
+
+    root.pendingBrightnessTargets = nextPending
+    root.brightnessStateDirty = true
+    root.flushBrightnessWrites()
+  }
+
+  function setBrightness(value) {
+    root.setMasterBrightness(value)
+  }
+
+  function previewMasterBrightness(value) {
     root.brightnessPercent = Model.clampBrightness(value)
     brightnessDebounce.restart()
+  }
+
+  function setMonitorBrightness(monitorName, value) {
+    if (!monitorName) return
+    var percent = Model.clampBrightness(value)
+    var updates = {}
+    updates[monitorName] = percent
+    root.updateDisplaysBrightnessLocal(updates, null)
+
+    var nextPending = Object.assign({}, root.pendingBrightnessTargets)
+    nextPending[monitorName] = percent
+    root.pendingBrightnessTargets = nextPending
+    root.brightnessStateDirty = true
+    root.flushBrightnessWrites()
+  }
+
+  function setSelectedBrightness(value) {
+    var d = root.selectedDisplay
+    if (!d || !d.brightnessAvailable) return
+    root.setMonitorBrightness(d.name, value)
+  }
+
+  function previewSelectedBrightness(value) {
+    var d = root.selectedDisplay
+    if (!d || !d.brightnessAvailable) return
+    var percent = Model.clampBrightness(value)
+    var updates = {}
+    updates[d.name] = percent
+    root.updateDisplaysBrightnessLocal(updates, null)
+    selectedBrightnessDebounce.targetMonitor = d.name
+    selectedBrightnessDebounce.targetPercent = percent
+    selectedBrightnessDebounce.restart()
+  }
+
+  function toggleSelectedBrightnessOverride() {
+    var d = root.selectedDisplay
+    if (!d || !d.brightnessAvailable) return
+
+    var nextOv = Object.assign({}, root.brightnessOverrides)
+    var overrideUpdates = {}
+    var brightnessUpdates = null
+    var nextPending = Object.assign({}, root.pendingBrightnessTargets)
+
+    if (nextOv[d.name] === true) {
+      delete nextOv[d.name]
+      overrideUpdates[d.name] = false
+      brightnessUpdates = {}
+      brightnessUpdates[d.name] = root.brightnessPercent
+      nextPending[d.name] = root.brightnessPercent
+    } else {
+      nextOv[d.name] = true
+      overrideUpdates[d.name] = true
+      if (d.brightness <= 0 && root.brightnessPercent > 0) {
+        brightnessUpdates = {}
+        brightnessUpdates[d.name] = root.brightnessPercent
+      }
+    }
+
+    root.brightnessOverrides = nextOv
+    root.updateDisplaysBrightnessLocal(brightnessUpdates, overrideUpdates)
+    root.pendingBrightnessTargets = nextPending
+    root.brightnessStateDirty = true
+    root.flushBrightnessWrites()
   }
 
   function showBrightnessOsd(percent) {
@@ -375,16 +501,52 @@ Panel {
       waitForEnd: true
       onStreamFinished: {
         var parsed = Model.parseState(text)
+        var preserveBrightness = root.brightnessBusy()
         root.brightnessAvailable = parsed.brightnessAvailable
-        root.brightnessPercent = parsed.brightnessPercent
+        root.brightnessCapableCount = parsed.brightnessCapableCount
         root.focusedMonitor = parsed.focusedMonitor
         root.enabledDisplayCount = parsed.enabledDisplayCount
+
+        if (!preserveBrightness) {
+          root.brightnessPercent = parsed.brightnessPercent
+          root.brightnessOverrides = parsed.brightnessOverrides
+        } else {
+          // Keep optimistic local brightness/override state while writes are in flight.
+          var existingByName = {}
+          for (var e = 0; e < root.liveDisplays.length; e++) {
+            existingByName[root.liveDisplays[e].name] = root.liveDisplays[e]
+          }
+          for (var p = 0; p < parsed.displays.length; p++) {
+            var pd = parsed.displays[p]
+            var prev = existingByName[pd.name]
+            if (prev) {
+              pd.brightness = prev.brightness
+              pd.brightnessOverride = root.brightnessOverrides[pd.name] === true
+            }
+          }
+        }
 
         var hadChanges = root.hasPendingChanges && root.liveDisplays.length > 0
         root.liveDisplays = parsed.displays
 
         if ((!hadChanges && root.draggingName === "") || root.draftDisplays.length === 0) {
           root.draftDisplays = Model.cloneDisplays(parsed.displays)
+        } else if (!preserveBrightness) {
+          // Keep draft layout intact while syncing fresh per-display brightness readings.
+          var freshByName = {}
+          for (var f = 0; f < parsed.displays.length; f++) {
+            freshByName[parsed.displays[f].name] = parsed.displays[f]
+          }
+          var nextDraft = Model.cloneDisplays(root.draftDisplays)
+          for (var u = 0; u < nextDraft.length; u++) {
+            var fd = freshByName[nextDraft[u].name]
+            if (fd) {
+              nextDraft[u].brightnessAvailable = fd.brightnessAvailable
+              nextDraft[u].brightness = fd.brightness
+              nextDraft[u].brightnessOverride = fd.brightnessOverride
+            }
+          }
+          root.draftDisplays = nextDraft
         }
 
         // Keep selected monitor valid, defaulting to focused or primary display.
@@ -442,7 +604,16 @@ Panel {
     id: brightnessDebounce
     interval: 180
     repeat: false
-    onTriggered: root.setBrightness(root.brightnessPercent)
+    onTriggered: root.setMasterBrightness(root.brightnessPercent)
+  }
+
+  Timer {
+    id: selectedBrightnessDebounce
+    interval: 180
+    repeat: false
+    property string targetMonitor: ""
+    property int targetPercent: 100
+    onTriggered: root.setMonitorBrightness(targetMonitor, targetPercent)
   }
 
   Process {
@@ -450,9 +621,7 @@ Panel {
     stdout: StdioCollector { waitForEnd: true }
     onRunningChanged: {
       if (running) return
-      if (root.brightnessSetQueued) {
-        root.setBrightness(root.pendingBrightnessPercent)
-      }
+      root.flushBrightnessWrites()
     }
   }
 
@@ -1196,116 +1365,212 @@ Panel {
                 }
               }
             }
+
+            // Per-monitor Brightness override (overrides master brightness)
+            Column {
+              visible: root.selectedHasBrightness && root.brightnessCapableCount > 1
+              width: parent.width
+              spacing: Style.space(6)
+
+              Row {
+                width: parent.width
+                spacing: Style.space(8)
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: "Brightness"
+                  color: Qt.darker(root.bar.foreground, 1.35)
+                  font.family: root.bar.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  width: root.formLabelWidth
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+
+                Item {
+                  width: parent.width - root.formLabelWidth - Style.space(8)
+                  height: root.controlHeight
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: root.selectedBrightnessOverridden
+                      ? ("Custom · " + Commons.I18n.formatNumber(Math.round(selectedBrightnessSlider.dragging ? selectedBrightnessSlider.liveValue : root.selectedBrightnessPercent)) + "%")
+                      : "Follows all displays"
+                    color: root.selectedBrightnessOverridden ? root.bar.foreground : Qt.darker(root.bar.foreground, 1.45)
+                    font.family: root.bar.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: root.selectedBrightnessOverridden
+                    elide: Text.ElideRight
+                    anchors.left: parent.left
+                    anchors.right: customBrightnessSwitch.left
+                    anchors.rightMargin: Style.space(8)
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+
+                  ToggleSwitch {
+                    id: customBrightnessSwitch
+                    checked: root.selectedBrightnessOverridden
+                    foreground: root.bar.foreground
+                    accent: Commons.Color.accent
+                    trackHeight: Style.space(18)
+                    cursorPad: Style.space(4)
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    onToggled: root.toggleSelectedBrightnessOverride()
+                  }
+                }
+              }
+
+              PanelSlider {
+                id: selectedBrightnessSlider
+                visible: root.selectedBrightnessOverridden
+                bar: root.bar
+                width: parent.width
+                minimum: 1
+                maximum: 100
+                step: 1
+                value: root.selectedBrightnessPercent
+                integer: true
+                onMoved: function(v) { root.previewSelectedBrightness(v) }
+                onReleased: function(v) {
+                  selectedBrightnessDebounce.stop()
+                  root.setSelectedBrightness(v)
+                }
+              }
+            }
           }
 
-          // ---------- Brightness ----------
+          // ---------- All Displays (Master Brightness & Text Size) ----------
           PanelSeparator {
-            visible: root.brightnessAvailable
             foreground: root.bar.foreground
           }
 
           Column {
-            visible: root.brightnessAvailable
             width: parent.width
-            spacing: Style.space(6)
+            spacing: Style.space(10)
 
-            Item {
+            PanelSectionHeader {
+              id: allDisplaysHeader
+              text: "ALL DISPLAYS"
+              foreground: root.bar.foreground
+              fontFamily: root.bar.fontFamily
+            }
+
+            // Master Brightness
+            Column {
+              visible: root.brightnessAvailable
               width: parent.width
-              implicitHeight: Math.max(brightnessHeader.implicitHeight, brightnessPercentText.implicitHeight)
+              spacing: Style.space(6)
 
-              PanelSectionHeader {
-                id: brightnessHeader
-                text: Commons.I18n.t("monitor.brightness")
-                foreground: root.bar.foreground
-                fontFamily: root.bar.fontFamily
-                anchors.left: parent.left
-                anchors.verticalCenter: parent.verticalCenter
+              Item {
+                width: parent.width
+                implicitHeight: Math.max(brightnessLabel.implicitHeight, brightnessPercentText.implicitHeight)
+
+                Text {
+                  id: brightnessLabel
+                  textFormat: Text.PlainText
+                  text: Commons.I18n.t("monitor.brightness")
+                  color: Qt.darker(root.bar.foreground, 1.35)
+                  font.family: root.bar.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  anchors.left: parent.left
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+
+                Text {
+                  id: brightnessPercentText
+                  textFormat: Text.PlainText
+                  text: {
+                    var pct = Commons.I18n.formatNumber(Math.round(brightnessSlider.dragging ? brightnessSlider.liveValue : root.brightnessPercent)) + "%"
+                    if (root.brightnessOverrideCount > 0 && root.brightnessCapableCount > 1) {
+                      if (root.brightnessOverrideCount >= root.brightnessCapableCount) {
+                        return "All custom · " + pct
+                      }
+                      return root.brightnessOverrideCount + " custom · " + pct
+                    }
+                    return pct
+                  }
+                  color: Qt.darker(root.bar.foreground, 1.4)
+                  font.family: root.bar.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  anchors.right: parent.right
+                  anchors.rightMargin: Style.space(6)
+                  anchors.verticalCenter: parent.verticalCenter
+                }
               }
 
-              Text {
-                id: brightnessPercentText
-                textFormat: Text.PlainText
-                text: Commons.I18n.formatNumber(Math.round(brightnessSlider.dragging ? brightnessSlider.liveValue : root.brightnessPercent)) + "%"
-                color: Qt.darker(root.bar.foreground, 1.4)
-                font.family: root.bar.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-                anchors.right: parent.right
-                anchors.rightMargin: Style.space(6)
-                anchors.verticalCenter: parent.verticalCenter
+              PanelSlider {
+                id: brightnessSlider
+                bar: root.bar
+                width: parent.width
+                minimum: 1
+                maximum: 100
+                step: 1
+                value: root.brightnessPercent
+                integer: true
+                onMoved: function(v) { root.previewMasterBrightness(v) }
+                onReleased: function(v) {
+                  brightnessDebounce.stop()
+                  root.setMasterBrightness(v)
+                }
               }
             }
 
-            PanelSlider {
-              id: brightnessSlider
-              bar: root.bar
+            // Text size
+            Column {
               width: parent.width
-              minimum: 1
-              maximum: 100
-              step: 1
-              value: root.brightnessPercent
-              integer: true
-              onMoved: function(v) { root.previewBrightness(v) }
-              onReleased: function(v) {
-                brightnessDebounce.stop()
-                root.setBrightness(v)
-              }
-            }
-          }
+              spacing: Style.space(6)
 
-          // ---------- Text size ----------
-          PanelSeparator {
-            foreground: root.bar.foreground
-          }
+              Item {
+                width: parent.width
+                implicitHeight: Math.max(textSizeLabel.implicitHeight, textSizePx.implicitHeight)
 
-          Column {
-            width: parent.width
-            spacing: Style.space(6)
+                Text {
+                  id: textSizeLabel
+                  textFormat: Text.PlainText
+                  text: Commons.I18n.t("monitor.textSize")
+                  color: Qt.darker(root.bar.foreground, 1.35)
+                  font.family: root.bar.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  anchors.left: parent.left
+                  anchors.verticalCenter: parent.verticalCenter
+                }
 
-            Item {
-              width: parent.width
-              implicitHeight: Math.max(textSizeHeader.implicitHeight, textSizePx.implicitHeight)
-
-              PanelSectionHeader {
-                id: textSizeHeader
-                text: Commons.I18n.t("monitor.textSize")
-                foreground: root.bar.foreground
-                fontFamily: root.bar.fontFamily
-                anchors.left: parent.left
-                anchors.verticalCenter: parent.verticalCenter
+                Text {
+                  id: textSizePx
+                  textFormat: Text.PlainText
+                  text: Commons.I18n.formatNumber(textSizeSlider.dragging
+                         ? root.textSizeStops[Math.round(textSizeSlider.liveValue)]
+                         : root.displayedTextPx()) + "px"
+                  color: Qt.darker(root.bar.foreground, 1.4)
+                  font.family: root.bar.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  anchors.right: parent.right
+                  anchors.rightMargin: Style.space(6)
+                  anchors.verticalCenter: parent.verticalCenter
+                }
               }
 
-              Text {
-                id: textSizePx
-                textFormat: Text.PlainText
-                text: Commons.I18n.formatNumber(textSizeSlider.dragging
-                       ? root.textSizeStops[Math.round(textSizeSlider.liveValue)]
-                       : root.displayedTextPx()) + "px"
-                color: Qt.darker(root.bar.foreground, 1.4)
-                font.family: root.bar.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-                anchors.right: parent.right
-                anchors.rightMargin: Style.space(6)
-                anchors.verticalCenter: parent.verticalCenter
-              }
-            }
-
-            PanelSlider {
-              id: textSizeSlider
-              bar: root.bar
-              width: parent.width
-              minimum: 0
-              maximum: root.textSizeStops.length - 1
-              step: 1
-              integer: true
-              tickCount: root.textSizeStops.length
-              value: root.currentTextIndex()
-              onReleased: function(v) {
-                var idx = Math.round(v)
-                root.markReflowing()
-                root.textSizePreviewIndex = idx
-                root.setTextSize(root.textSizeStops[idx])
+              PanelSlider {
+                id: textSizeSlider
+                bar: root.bar
+                width: parent.width
+                minimum: 0
+                maximum: root.textSizeStops.length - 1
+                step: 1
+                integer: true
+                tickCount: root.textSizeStops.length
+                value: root.currentTextIndex()
+                onReleased: function(v) {
+                  var idx = Math.round(v)
+                  root.markReflowing()
+                  root.textSizePreviewIndex = idx
+                  root.setTextSize(root.textSizeStops[idx])
+                }
               }
             }
           }

@@ -88,4 +88,44 @@ assert.strictEqual(hzOpts[2].label, "60 Hz");
 // Switching to a resolution without 144Hz falls back to highest supported rate
 assert.strictEqual(Model.pickRefreshForResolution(modes, 1280, 720, 144), 60);
 
+// 7. Multi-monitor brightness parsing, master targets, and overrides
+const multiState = Model.parseState(JSON.stringify({
+  brightness: "80",
+  focusedMonitor: "DP-1",
+  xrandrPrimary: "DP-1",
+  brightnessState: { master: 80, overrides: { "HDMI-A-1": true } },
+  displays: [
+    { name: "DP-1", width: 1920, height: 1080, refreshRate: 144, x: 0, y: 0, scale: 1, transform: 0, focused: true, enabled: true, brightnessAvailable: true, brightness: 80 },
+    { name: "HDMI-A-1", width: 1920, height: 1080, refreshRate: 60, x: 1920, y: 0, scale: 1, transform: 0, focused: false, enabled: true, brightnessAvailable: true, brightness: 40 }
+  ]
+}));
+assert.strictEqual(multiState.brightnessAvailable, true);
+assert.strictEqual(multiState.brightnessPercent, 80);
+assert.strictEqual(multiState.brightnessCapableCount, 2);
+assert.strictEqual(multiState.displays[0].brightnessOverride, false);
+assert.strictEqual(multiState.displays[1].brightnessOverride, true);
+assert.strictEqual(multiState.displays[1].brightness, 40);
+assert.deepStrictEqual(Model.masterBrightnessTargets(multiState.displays, multiState.brightnessOverrides), ["DP-1"]);
+assert.strictEqual(Model.countBrightnessOverrides(multiState.displays, multiState.brightnessOverrides), 1);
+
+// When all monitors are overridden, master falls back to saved master
+const allOverridden = Model.parseState(JSON.stringify({
+  focusedMonitor: "DP-1",
+  brightnessState: { master: 65, overrides: { "DP-1": true, "HDMI-A-1": true } },
+  displays: [
+    { name: "DP-1", width: 1920, height: 1080, enabled: true, focused: true, brightnessAvailable: true, brightness: 90 },
+    { name: "HDMI-A-1", width: 1920, height: 1080, enabled: true, focused: false, brightnessAvailable: true, brightness: 30 }
+  ]
+}));
+assert.strictEqual(allOverridden.brightnessPercent, 65);
+assert.deepStrictEqual(Model.masterBrightnessTargets(allOverridden.displays, allOverridden.brightnessOverrides), []);
+assert.strictEqual(Model.countBrightnessOverrides(allOverridden.displays, allOverridden.brightnessOverrides), 2);
+
+// Payload builder clamps and filters overrides
+const payload = JSON.parse(Model.buildBrightnessPayload(120, { "HDMI-A-1": true, "DP-1": false }, { "DP-1": 0 }));
+assert.deepStrictEqual(payload, {
+  state: { master: 100, overrides: { "HDMI-A-1": true } },
+  targets: [{ monitor: "DP-1", percent: 1 }]
+});
+
 console.log("All Model.js tests passed!");
